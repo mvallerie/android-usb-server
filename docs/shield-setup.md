@@ -41,6 +41,11 @@ While sharing, the controller is **claimed by this app**. Android's own gamepad 
 so the Shield UI and Moonlight do not see the controller. Navigate the Shield with its remote. When
 you stop sharing, Android gets the controller back.
 
+To share the controller only while a PC uses it, tick Settings → *Give the device back to Android when
+the PC detaches*, then stop and start sharing. Android keeps the controller until the PC runs
+`usbip attach` and gets it back on `usbip detach`. If the connection is lost instead, Android gets it
+back after the delay set below the checkbox.
+
 ## Troubleshooting
 
 - **Shared but no input on the PC:** stop sharing and press the D-pad. If the Shield menus don't react

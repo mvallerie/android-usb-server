@@ -69,6 +69,7 @@ Rules that override convenience:
 | [023](TICKET-023.md) | BUG: stale selection after adapter mode change | 8 | done | P1 | 014 |
 | [024](TICKET-024.md) | **[HW]** Adapter sends no input reports on Shield in XInput mode | 3 | done | P0 | 004 |
 | [025](TICKET-025.md) | BUG: claiming adapter during host detection leaves it silent | 7 | in_progress | P0 | 024 |
+| [026](TICKET-026.md) | **[HW]** Return the device to Android when the PC detaches | 7 | in_progress | P2 | 009, 012 |
 
 Statuses in this table are kept in sync with each ticket's header.
 

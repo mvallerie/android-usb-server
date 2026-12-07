@@ -62,7 +62,7 @@ capacity does not grow.
 | Event | Handling |
 |---|---|
 | CMD_UNLINK | discard → reply after reap (see above) |
-| Client closes / resets / keepalive timeout (~16 s) | all its URBs discarded; their late completions are dropped by generation tag |
+| Client closes / resets / timeout (10–12 s, set by `TCP_USER_TIMEOUT`) | all its URBs discarded; their late completions are dropped by generation tag |
 | Same PC re-imports while an old session lingers | old session evicted, new one accepted |
 | Different PC imports while attached | `ST_DEV_BUSY` |
 | Device unplug / re-enumeration | `POLLHUP`/`-ENODEV` → server stops, service waits for `USB_DEVICE_ATTACHED` of the same VID:PID and restarts |
@@ -70,6 +70,39 @@ capacity does not grow.
 
 Backend tags are `generation << 32 | seqnum`, so a late completion from a previous session can
 never be mistaken for a new session's transfer with the same seqnum.
+
+## Return on detach (option, off by default)
+
+By default the app holds the device from Start to Stop. With *Give the device back to Android when
+the PC detaches*, the service opens the device without claiming it, and the core moves the
+interfaces back and forth on the same fd:
+
+| Event | Device |
+|---|---|
+| Sharing starts | stays with Android; the server listens (`with_android`) |
+| Client imports | core claims every interface (same ioctls as `claimInterface(force=true)`) before it replies; if that fails the import is refused with `ST_DEV_BUSY` / `ST_DEV_ERR` and the server keeps listening |
+| Client detaches | released, kernel drivers re-probed (`USBDEVFS_CONNECT`) |
+| Connection lost, protocol error, client not reading | kept for the configured delay (60 s; 0 = until the next detach), then returned (`connection_lost`). A client that imports in the meantime takes over the claim |
+| Stop | returned after the URBs are drained |
+
+USB/IP has no detach message. `usbip detach` on Linux calls `kernel_sock_shutdown(SHUT_RDWR)`
+(`vhci_shutdown_connection`), so it arrives as a TCP FIN; a broken connection arrives as a reset or a
+timeout. Details:
+
+- If the server is still sending when the FIN arrives, the client's kernel answers with a RST. The
+  first socket error is then `EPIPE`, against `ECONNRESET` for a RST alone. Only the first error is
+  reliable: later reads return 0 in both cases.
+- If the client's kernel still has unsent data when it detaches, it can drop the FIN and send only a
+  RST. That counts as a lost connection, so the device returns after the delay. Gamepad traffic does
+  not queue enough for this.
+- An error inside the client's `vhci_hcd` also ends in a FIN and counts as a detach.
+- A PC that is switched off without detaching sends nothing, which is why the delay exists.
+
+All interfaces are released before any driver is re-probed, because a driver that spans two
+interfaces (such as `cdc-acm`) does not bind while one of them is still claimed. Re-probing is
+synchronous: a device that does not answer can block the server thread for a few seconds. If the app
+is killed while it holds the device, the kernel releases the interfaces without re-probing; replug
+the device, or attach and detach once.
 
 ## Security
 
