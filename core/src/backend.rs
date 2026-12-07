@@ -44,6 +44,12 @@ pub struct Completion<'a> {
 }
 
 pub trait UsbBackend {
+    /// Take these interfaces from the kernel's own drivers. On `Err` (negative Linux errno) nothing
+    /// stays taken. Only used with the "return on detach" option; otherwise the caller of
+    /// `server::start` has already claimed the interfaces.
+    fn acquire(&mut self, interfaces: &[u8]) -> Result<(), i32>;
+    /// Give back everything `acquire` took and let the kernel's drivers bind again.
+    fn release(&mut self);
     /// Start a transfer. `Err` carries a negative Linux errno; the transfer was not started.
     fn submit(&mut self, s: &Submit<'_>) -> Result<(), i32>;
     /// Request cancellation. Returns true if the transfer was still pending in the kernel; it will
@@ -83,6 +89,11 @@ pub mod mock {
         pub set_interface_calls: Vec<(u16, u16)>,
         pub clear_halt_calls: Vec<u8>,
         pub fail_submit: Option<i32>,
+        pub fail_acquire: Option<i32>,
+        /// Interfaces currently taken by `acquire`.
+        pub held: Vec<u8>,
+        pub acquires: usize,
+        pub releases: usize,
         pub gone: bool,
     }
 
@@ -95,6 +106,22 @@ pub mod mock {
     }
 
     impl UsbBackend for MockBackend {
+        fn acquire(&mut self, interfaces: &[u8]) -> Result<(), i32> {
+            assert!(self.held.is_empty(), "acquired twice");
+            if let Some(e) = self.fail_acquire {
+                return Err(e);
+            }
+            self.held = interfaces.to_vec();
+            self.acquires += 1;
+            Ok(())
+        }
+
+        fn release(&mut self) {
+            assert!(!self.held.is_empty(), "released without being held");
+            self.held.clear();
+            self.releases += 1;
+        }
+
         fn submit(&mut self, s: &Submit<'_>) -> Result<(), i32> {
             if self.gone {
                 return Err(-crate::errno::ENODEV);

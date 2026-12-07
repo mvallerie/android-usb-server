@@ -3,6 +3,7 @@
 
 use std::net::IpAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::time::Duration;
 
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
@@ -10,6 +11,7 @@ use jni::JNIEnv;
 
 use crate::acl::AccessPolicy;
 use crate::descriptors;
+use crate::engine::ReturnOnDetach;
 use crate::server::{self, ServerConfig, ServerHandle};
 use crate::usbfs::UsbFs;
 use crate::{log_error, log_info};
@@ -34,6 +36,8 @@ fn start(
     port: jint,
     allowed_client: &JString,
     verbose: jboolean,
+    return_on_detach: jboolean,
+    lost_delay_sec: jint,
 ) -> Result<jlong, String> {
     crate::log::set_verbose(verbose == JNI_TRUE);
     let raw = env.convert_byte_array(raw).map_err(|e| format!("descriptors: {e}"))?;
@@ -63,7 +67,10 @@ fn start(
         dev.record.speed,
         dev.record.interfaces.len()
     );
-    let cfg = ServerConfig { port: port as u16, policy: AccessPolicy { allowed_client: allowed } };
+    let return_on_detach = (return_on_detach == JNI_TRUE).then(|| ReturnOnDetach {
+        lost_delay: (lost_delay_sec > 0).then(|| Duration::from_secs(lost_delay_sec as u64)),
+    });
+    let cfg = ServerConfig { port: port as u16, policy: AccessPolicy { allowed_client: allowed }, return_on_detach };
     let handle = server::start(usb, fd, dev, cfg).map_err(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse {
             format!("port {port} is already in use")
@@ -86,9 +93,23 @@ pub extern "system" fn Java_io_github_jtmelhorn_usbipbridge_NativeBridge_nativeS
     port: jint,
     allowed_client: JString<'l>,
     verbose: jboolean,
+    return_on_detach: jboolean,
+    lost_delay_sec: jint,
 ) -> jlong {
     let r = catch_unwind(AssertUnwindSafe(|| {
-        start(&mut env, fd, &raw, bus_num, dev_num, &path, port, &allowed_client, verbose)
+        start(
+            &mut env,
+            fd,
+            &raw,
+            bus_num,
+            dev_num,
+            &path,
+            port,
+            &allowed_client,
+            verbose,
+            return_on_detach,
+            lost_delay_sec,
+        )
     }));
     match r {
         Ok(Ok(h)) => h,

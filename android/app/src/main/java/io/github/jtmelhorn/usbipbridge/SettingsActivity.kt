@@ -41,6 +41,22 @@ class SettingsActivity : Activity() {
         }
         col.addView(verbose)
 
+        val returnOnDetach = CheckBox(this).apply {
+            text = getString(R.string.return_on_detach)
+            isChecked = prefs.returnOnDetach
+            setTextColor(getColor(R.color.fg))
+            textSize = 18f
+        }
+        col.addView(returnOnDetach)
+
+        col.addView(Ui.text(this, getString(R.string.lost_delay)))
+        val lostDelay = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(prefs.lostDelaySec.toString())
+            setTextColor(getColor(R.color.fg))
+        }
+        col.addView(lostDelay)
+
         col.addView(
             Ui.text(
                 this,
@@ -53,14 +69,18 @@ class SettingsActivity : Activity() {
         val msg = Ui.text(this, "", 16f, color = getColor(R.color.accent))
         col.addView(Ui.button(this, getString(R.string.save)) {
             val p = port.text.toString().trim().toIntOrNull()
+            val delay = lostDelay.text.toString().trim().toIntOrNull()
             val a = allowed.text.toString().trim()
             when {
                 p == null || p !in 1..65535 -> msg.text = "Port must be 1–65535."
                 a.isNotEmpty() && !looksLikeIp(a) -> msg.text = "Allowed client must be an IP address."
+                delay == null || delay !in 0..86400 -> msg.text = "Delay must be 0–86400 seconds."
                 else -> {
                     prefs.port = p
                     prefs.allowedClient = a
                     prefs.verbose = verbose.isChecked
+                    prefs.returnOnDetach = returnOnDetach.isChecked
+                    prefs.lostDelaySec = delay
                     msg.text = "Saved."
                 }
             }

@@ -4,11 +4,12 @@
 //! in here, which keeps every lifecycle rule testable on any host.
 
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::acl::{canonical, AccessPolicy};
 use crate::backend::UsbBackend;
 use crate::descriptors::DeviceInfo;
+use crate::errno::EBUSY;
 use crate::proto::{ST_DEV_BUSY, ST_DEV_ERR};
 use crate::session::{Flow, Phase, Session};
 use crate::stats::{us_between, Stats};
@@ -25,6 +26,15 @@ pub const MAX_CONNECTIONS: usize = 4;
 pub enum UsbEvent {
     Ok,
     DeviceGone,
+}
+
+/// "Return on detach" option: the device stays with Android until a client imports it and goes
+/// back when that client detaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReturnOnDetach {
+    /// How long to keep the device after a connection is lost rather than closed by the client.
+    /// `None` keeps it until the next detach.
+    pub lost_delay: Option<Duration>,
 }
 
 struct Conn {
@@ -53,6 +63,11 @@ pub struct Engine {
     next_generation: u32,
     imported: Option<ConnId>,
     device_gone: bool,
+    return_on_detach: Option<ReturnOnDetach>,
+    /// We took the interfaces from Android (only ever true with `return_on_detach`).
+    holding: bool,
+    /// When to give the device back after a lost connection.
+    return_at: Option<Instant>,
     pub stats: Stats,
 }
 
@@ -66,8 +81,16 @@ impl Engine {
             next_generation: 1,
             imported: None,
             device_gone: false,
+            return_on_detach: None,
+            holding: false,
+            return_at: None,
             stats: Stats::default(),
         }
+    }
+
+    pub fn with_return_on_detach(mut self, option: Option<ReturnOnDetach>) -> Self {
+        self.return_on_detach = option;
+        self
     }
 
     pub fn device(&self) -> &DeviceInfo {
@@ -184,6 +207,16 @@ impl Engine {
                 None => self.imported = None,
             }
         }
+        if self.return_on_detach.is_some() && !self.holding {
+            if let Err(e) = be.acquire(&self.dev.interface_numbers) {
+                log_warn!("import from {peer} refused: could not take the device from Android ({e})");
+                let c = &mut self.conns[i];
+                c.session.reject_import(if e == -EBUSY { ST_DEV_BUSY } else { ST_DEV_ERR }, &mut c.out);
+                return;
+            }
+            self.holding = true;
+        }
+        self.return_at = None;
         let c = &mut self.conns[i];
         c.session.accept_import(&self.dev, &mut c.out);
         self.imported = Some(c.id);
@@ -274,14 +307,59 @@ impl Engine {
         }
     }
 
-    /// The peer closed the connection or the socket failed.
+    /// The peer closed the connection (TCP FIN), which is how `usbip detach` looks from here.
     pub fn on_peer_closed(&mut self, id: ConnId, be: &mut dyn UsbBackend) {
         if let Some(i) = self.idx(id) {
-            if self.imported == Some(id) {
+            let detached = self.imported == Some(id);
+            if detached {
                 log_info!("client {} detached", self.conns[i].peer);
             }
             self.kill(i, be);
+            if detached {
+                self.give_back(be);
+            }
         }
+    }
+
+    /// The connection failed (reset, timeout) without the peer closing it. With "return on detach"
+    /// the device is kept for now; see [`Engine::tick`].
+    pub fn on_peer_lost(&mut self, id: ConnId, be: &mut dyn UsbBackend) {
+        if let Some(i) = self.idx(id) {
+            if self.imported == Some(id) {
+                log_warn!("connection to client {} lost", self.conns[i].peer);
+            }
+            self.kill(i, be);
+        }
+    }
+
+    /// Give the interfaces back to Android if we took them.
+    fn give_back(&mut self, be: &mut dyn UsbBackend) {
+        self.return_at = None;
+        if std::mem::take(&mut self.holding) {
+            be.release();
+            if !self.device_gone {
+                log_info!("device returned to Android");
+            }
+        }
+    }
+
+    /// Called regularly by the driver. Every way a session can end other than a detach (lost
+    /// connection, protocol error, client not reading) leaves the device held without a client;
+    /// this starts the delay and gives the device back when it expires.
+    pub fn tick(&mut self, be: &mut dyn UsbBackend, now: Instant) {
+        if !self.holding || self.imported.is_some() || self.device_gone {
+            return;
+        }
+        let Some(delay) = self.return_on_detach.and_then(|r| r.lost_delay) else { return };
+        if now >= *self.return_at.get_or_insert(now + delay) {
+            log_info!("no client came back within {} s", delay.as_secs());
+            self.give_back(be);
+        }
+    }
+
+    /// Last step of a stop, once the transfers are drained.
+    pub fn finish(&mut self, be: &mut dyn UsbBackend) {
+        self.give_back(be);
     }
 
     /// Remove connections that are finished. Returns their ids so the driver can drop sockets.
@@ -311,16 +389,25 @@ impl Engine {
     }
 
     pub fn status_json(&self, running: bool) -> String {
+        let mut detail = String::new();
         let (state, client) = if !running {
             ("stopped", String::new())
         } else if self.device_gone {
             ("device_gone", String::new())
         } else if let Some(p) = self.imported_peer() {
             ("attached", p.to_string())
+        } else if self.holding {
+            // detail: seconds until the device goes back to Android; empty if it is kept
+            if let Some(t) = self.return_at {
+                detail = t.saturating_duration_since(Instant::now()).as_secs().to_string();
+            }
+            ("connection_lost", String::new())
+        } else if self.return_on_detach.is_some() {
+            ("with_android", String::new())
         } else {
             ("listening", String::new())
         };
-        self.stats.to_json(state, &client, "")
+        self.stats.to_json(state, &client, &detail)
     }
 }
 
@@ -591,5 +678,173 @@ mod tests {
         e.advance_output(a, n - n / 2, t0 + std::time::Duration::from_micros(80));
         let s = e.stats.turnaround.summary();
         assert_eq!((s.n, s.min), (1, 80));
+    }
+
+    // ---- "return on detach" option ----
+
+    const DELAY: Duration = Duration::from_secs(60);
+
+    fn engine_returning(lost_delay: Option<Duration>) -> Engine {
+        engine().with_return_on_detach(Some(ReturnOnDetach { lost_delay }))
+    }
+
+    fn state(e: &Engine) -> String {
+        let j = e.status_json(true);
+        j["{\"state\":\"".len()..].split('"').next().unwrap().to_string()
+    }
+
+    #[test]
+    fn option_off_never_touches_interfaces() {
+        let mut e = engine();
+        let mut be = MockBackend::default();
+        let a = attach(&mut e, &mut be, PC);
+        e.on_peer_closed(a, &mut be);
+        e.take_closable(&mut be);
+        let b = attach(&mut e, &mut be, PC);
+        e.on_peer_lost(b, &mut be);
+        e.tick(&mut be, Instant::now() + 100 * DELAY);
+        e.finish(&mut be);
+        assert_eq!((be.acquires, be.releases), (0, 0));
+        assert_eq!(state(&e), "listening");
+    }
+
+    #[test]
+    fn import_takes_device_and_detach_returns_it_twice() {
+        let mut e = engine_returning(Some(DELAY));
+        let mut be = MockBackend::default();
+        for round in 1..=2 {
+            assert_eq!(state(&e), "with_android");
+            let a = attach(&mut e, &mut be, PC);
+            assert_eq!(be.held, e.device().interface_numbers);
+            assert!(!be.held.is_empty());
+            assert_eq!(state(&e), "attached");
+            e.on_data(a, &submit_bytes(2, 1), &mut be);
+            e.on_peer_closed(a, &mut be);
+            assert_eq!((be.acquires, be.releases), (round, round));
+            assert!(be.held.is_empty());
+            e.take_closable(&mut be);
+            e.on_usb_ready(&mut be, Instant::now());
+            assert_eq!(be.in_flight(), 0);
+        }
+        assert_eq!(state(&e), "with_android");
+    }
+
+    #[test]
+    fn device_list_query_does_not_take_or_return_device() {
+        let mut e = engine_returning(Some(DELAY));
+        let mut be = MockBackend::default();
+        let mut b = Vec::new();
+        encode_op_request(&mut b, &OpRequest::DevList);
+        let q = e.admit(ip(PC)).unwrap();
+        e.on_data(q, &b, &mut be);
+        e.on_peer_closed(q, &mut be);
+        assert_eq!(be.acquires, 0);
+
+        attach(&mut e, &mut be, PC);
+        let q = e.admit(ip(PC)).unwrap();
+        e.on_data(q, &b, &mut be);
+        e.on_peer_closed(q, &mut be);
+        assert_eq!(be.releases, 0);
+    }
+
+    #[test]
+    fn lost_connection_keeps_device_for_the_delay() {
+        let mut e = engine_returning(Some(DELAY));
+        let mut be = MockBackend::default();
+        let a = attach(&mut e, &mut be, PC);
+        let t0 = Instant::now();
+        e.tick(&mut be, t0 + 10 * DELAY); // attached: no delay running
+        e.on_peer_lost(a, &mut be);
+        e.take_closable(&mut be);
+        e.tick(&mut be, t0);
+        e.tick(&mut be, t0 + DELAY / 2);
+        assert_eq!(be.releases, 0);
+        assert_eq!(state(&e), "connection_lost");
+
+        // The PC comes back in time: same claim, delay cancelled, and a later loss gets a full one.
+        let b = attach(&mut e, &mut be, PC);
+        e.tick(&mut be, t0 + 2 * DELAY);
+        assert_eq!((be.acquires, be.releases), (1, 0));
+        e.on_peer_lost(b, &mut be);
+        e.take_closable(&mut be);
+        let t1 = t0 + 3 * DELAY;
+        e.tick(&mut be, t1);
+        e.tick(&mut be, t1 + DELAY - Duration::from_millis(1));
+        assert_eq!(be.releases, 0);
+        e.tick(&mut be, t1 + DELAY);
+        assert_eq!(be.releases, 1);
+        assert_eq!(state(&e), "with_android");
+        attach(&mut e, &mut be, PC);
+        assert_eq!(be.acquires, 2);
+    }
+
+    #[test]
+    fn without_delay_lost_connection_keeps_device_until_next_detach() {
+        let mut e = engine_returning(None);
+        let mut be = MockBackend::default();
+        let a = attach(&mut e, &mut be, PC);
+        e.on_peer_lost(a, &mut be);
+        e.take_closable(&mut be);
+        e.tick(&mut be, Instant::now() + 1000 * DELAY);
+        assert_eq!(be.releases, 0);
+        let b = attach(&mut e, &mut be, PC);
+        e.on_peer_closed(b, &mut be);
+        assert_eq!((be.acquires, be.releases), (1, 1));
+    }
+
+    #[test]
+    fn failed_take_refuses_import_and_server_goes_on() {
+        let mut e = engine_returning(Some(DELAY));
+        let mut be = MockBackend::default();
+        for (errno, status) in [(EBUSY, ST_DEV_BUSY), (EIO, ST_DEV_ERR)] {
+            be.fail_acquire = Some(-errno);
+            let a = e.admit(ip(PC)).unwrap();
+            e.on_data(a, &import_bytes(), &mut be);
+            assert_eq!(flush(&mut e, a), vec![0x01, 0x11, 0x00, 0x03, 0, 0, 0, status as u8]);
+            assert_eq!(e.take_closable(&mut be), vec![a]);
+            assert_eq!(e.imported_peer(), None);
+            assert_eq!(state(&e), "with_android");
+        }
+        assert_eq!(be.releases, 0);
+        be.fail_acquire = None;
+        attach(&mut e, &mut be, PC);
+    }
+
+    #[test]
+    fn reimport_by_same_machine_keeps_the_claim() {
+        let mut e = engine_returning(Some(DELAY));
+        let mut be = MockBackend::default();
+        let old = attach(&mut e, &mut be, PC);
+        attach(&mut e, &mut be, PC);
+        e.on_peer_closed(old, &mut be); // late close of the replaced connection
+        e.take_closable(&mut be);
+        e.tick(&mut be, Instant::now() + 10 * DELAY);
+        assert_eq!((be.acquires, be.releases), (1, 0));
+        assert_eq!(e.imported_peer(), Some(ip(PC)));
+    }
+
+    #[test]
+    fn protocol_error_counts_as_lost_connection() {
+        let mut e = engine_returning(Some(DELAY));
+        let mut be = MockBackend::default();
+        let a = attach(&mut e, &mut be, PC);
+        e.on_data(a, &[0xff; 48], &mut be);
+        e.take_closable(&mut be);
+        let t0 = Instant::now();
+        e.tick(&mut be, t0);
+        assert_eq!(be.releases, 0);
+        e.tick(&mut be, t0 + DELAY);
+        assert_eq!(be.releases, 1);
+    }
+
+    #[test]
+    fn stop_while_attached_returns_device() {
+        let mut e = engine_returning(None);
+        let mut be = MockBackend::default();
+        attach(&mut e, &mut be, PC);
+        e.shutdown(&mut be);
+        assert_eq!(be.releases, 0, "only after the transfers are drained");
+        e.finish(&mut be);
+        assert_eq!(be.releases, 1);
     }
 }

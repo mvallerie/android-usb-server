@@ -15,7 +15,13 @@ object NativeBridge {
         System.loadLibrary("usbipcore")
     }
 
-    /** Starts the USB/IP server on [port]; throws [IOException] with a readable message on failure. */
+    /**
+     * Starts the USB/IP server on [port]; throws [IOException] with a readable message on failure.
+     *
+     * With [returnOnDetach] the caller must not claim the interfaces: the core claims them when a
+     * PC attaches and gives them back to Android when it detaches, or [lostDelaySec] seconds after
+     * the connection is lost (0 = keep them until the next detach).
+     */
     @Throws(IOException::class)
     external fun nativeStart(
         fd: Int,
@@ -26,6 +32,8 @@ object NativeBridge {
         port: Int,
         allowedClient: String?,
         verbose: Boolean,
+        returnOnDetach: Boolean,
+        lostDelaySec: Int,
     ): Long
 
     /** Stops the server, cancels in-flight transfers and waits for them (bounded, about 1 s). */

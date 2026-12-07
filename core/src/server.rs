@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::acl::AccessPolicy;
 use crate::backend::UsbBackend;
 use crate::descriptors::DeviceInfo;
-use crate::engine::{ConnId, Engine, UsbEvent};
+use crate::engine::{ConnId, Engine, ReturnOnDetach, UsbEvent};
 use crate::{log_info, log_warn};
 
 pub const DEFAULT_PORT: u16 = 3240;
@@ -25,6 +25,8 @@ const READ_CHUNK: usize = 64 * 1024;
 pub struct ServerConfig {
     pub port: u16,
     pub policy: AccessPolicy,
+    /// `None`: the caller has claimed the interfaces and keeps them until the server stops.
+    pub return_on_detach: Option<ReturnOnDetach>,
 }
 
 pub struct ServerHandle {
@@ -140,7 +142,7 @@ fn start_inner<B: UsbBackend + Send + 'static>(
     let local_port = listener.local_addr()?.port();
     let (wake_r, wake_w) = make_pipe()?;
     let stop = Arc::new(AtomicBool::new(false));
-    let engine = Engine::new(dev, cfg.policy);
+    let engine = Engine::new(dev, cfg.policy).with_return_on_detach(cfg.return_on_detach);
     let status = Arc::new(Mutex::new(engine.status_json(true)));
     let (stop2, status2) = (stop.clone(), status.clone());
     log_info!("USB/IP server listening on port {local_port}");
@@ -231,8 +233,9 @@ impl<B: UsbBackend> Driver<B> {
                             Ok(n) => self.engine.on_data(*id, &buf[..n], &mut self.backend),
                             Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(_) => {
-                                self.engine.on_peer_closed(*id, &mut self.backend);
+                            Err(e) => {
+                                log_warn!("read failed: {e}");
+                                self.engine.on_peer_lost(*id, &mut self.backend);
                                 break;
                             }
                         }
@@ -273,8 +276,16 @@ impl<B: UsbBackend> Driver<B> {
                         Ok(n) => self.engine.advance_output(*id, n, Instant::now()),
                         Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                         Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                        Err(_) => {
+                        // EPIPE as the first error means the client closed (FIN) and then reset
+                        // because we were still sending; a reset alone reports ECONNRESET. The
+                        // first error has to decide: after it, reads return 0 in both cases.
+                        Err(e) if e.kind() == ErrorKind::BrokenPipe => {
                             self.engine.on_peer_closed(*id, &mut self.backend);
+                            break;
+                        }
+                        Err(e) => {
+                            log_warn!("write failed: {e}");
+                            self.engine.on_peer_lost(*id, &mut self.backend);
                             break;
                         }
                     }
@@ -292,6 +303,7 @@ impl<B: UsbBackend> Driver<B> {
             if device_gone {
                 break;
             }
+            self.engine.tick(&mut self.backend, now);
             let peer = self.engine.imported_peer();
             if peer != last_peer || now.duration_since(last_publish) >= STATUS_PERIOD {
                 last_peer = peer;
@@ -314,6 +326,7 @@ impl<B: UsbBackend> Driver<B> {
             unsafe { libc::poll(&mut p, 1, 20) };
             self.engine.on_usb_ready(&mut self.backend, Instant::now());
         }
+        self.engine.finish(&mut self.backend);
         let json = if device_gone { self.engine.status_json(true) } else { self.engine.status_json(false) };
         self.publish(json);
         log_info!("USB/IP server stopped{}", if device_gone { " (device disconnected)" } else { "" });
@@ -339,12 +352,14 @@ mod tests {
         w: RawFd,
         pending: Vec<u64>,
         ready: VecDeque<(u64, i32, Vec<u8>)>,
+        /// (acquires, releases)
+        claims: Arc<Mutex<(u32, u32)>>,
     }
 
     impl PipeMock {
         fn new() -> Self {
             let (r, w) = make_pipe().unwrap();
-            Self { r, w, pending: vec![], ready: VecDeque::new() }
+            Self { r, w, pending: vec![], ready: VecDeque::new(), claims: Arc::default() }
         }
         fn signal(&self) {
             unsafe { libc::write(self.w, b"x".as_ptr() as *const libc::c_void, 1) };
@@ -352,6 +367,13 @@ mod tests {
     }
 
     impl UsbBackend for PipeMock {
+        fn acquire(&mut self, _: &[u8]) -> Result<(), i32> {
+            self.claims.lock().unwrap().0 += 1;
+            Ok(())
+        }
+        fn release(&mut self) {
+            self.claims.lock().unwrap().1 += 1;
+        }
         fn submit(&mut self, s: &Submit<'_>) -> Result<(), i32> {
             self.pending.push(s.tag);
             if s.endpoint == 0x81 {
@@ -393,10 +415,16 @@ mod tests {
     }
 
     fn start_mock() -> ServerHandle {
+        start_mock_with(None).0
+    }
+
+    fn start_mock_with(return_on_detach: Option<ReturnOnDetach>) -> (ServerHandle, Arc<Mutex<(u32, u32)>>) {
         let mock = PipeMock::new();
         let fd = mock.r;
+        let claims = mock.claims.clone();
         let dev = descriptors::parse(&descriptors::tests::xbox360_raw(), "1-1", "/dev/bus/usb/001/005", 1, 5, 2).unwrap();
-        start_inner(mock, fd, libc::POLLIN, dev, ServerConfig { port: 0, policy: AccessPolicy::default() }).unwrap()
+        let cfg = ServerConfig { port: 0, policy: AccessPolicy::default(), return_on_detach };
+        (start_inner(mock, fd, libc::POLLIN, dev, cfg).unwrap(), claims)
     }
 
     fn connect(port: u16) -> TcpStream {
@@ -503,13 +531,84 @@ mod tests {
         assert!(h.status().contains("\"state\":\"stopped\""));
     }
 
+    /// Close the way the Linux client does (`vhci_shutdown_connection`): shutdown, then close.
+    fn detach(s: TcpStream) {
+        s.shutdown(Shutdown::Both).unwrap();
+    }
+
+    /// Close with a bare RST, without a FIN.
+    fn reset(s: TcpStream) {
+        let l = libc::linger { l_onoff: 1, l_linger: 0 };
+        let r = unsafe {
+            libc::setsockopt(
+                s.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                &l as *const libc::linger as *const libc::c_void,
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(r, 0);
+    }
+
+    #[test]
+    fn detach_returns_device_but_reset_keeps_it() {
+        let (mut h, claims) = start_mock_with(Some(ReturnOnDetach { lost_delay: None }));
+        let port = h.local_port;
+        let wait = |expected: (u32, u32)| {
+            let t0 = Instant::now();
+            while *claims.lock().unwrap() != expected {
+                assert!(t0.elapsed() < Duration::from_secs(2), "{:?}, expected {expected:?}", claims.lock().unwrap());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Two plain attach/detach cycles.
+        for round in 1..=2 {
+            let mut c = connect(port);
+            import(&mut c);
+            wait((round, round - 1));
+            detach(c);
+            wait((round, round));
+        }
+        // Detach while the server is sending: its late replies draw a RST after the FIN. Only a few
+        // requests, as a gamepad driver has: with more queued than the client's TCP may send at
+        // once, its kernel drops the unsent FIN and resets, which counts as a lost connection.
+        for round in 3..=40 {
+            let mut c = connect(port);
+            import(&mut c);
+            for i in 0..4 {
+                submit_in(&mut c, 2 * i + 2, 1);
+            }
+            detach(c);
+            wait((round, round));
+        }
+        // A reset keeps the device; the next client takes over the claim and its detach returns it.
+        let mut c = connect(port);
+        import(&mut c);
+        submit_in(&mut c, 2, 4);
+        reset(c);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(*claims.lock().unwrap(), (41, 40));
+        assert!(h.status().contains("\"state\":\"connection_lost\""), "{}", h.status());
+        let mut c = connect(port);
+        import(&mut c);
+        detach(c);
+        wait((41, 41));
+        // Stopping while attached returns it too.
+        let mut c = connect(port);
+        import(&mut c);
+        h.stop();
+        assert_eq!(*claims.lock().unwrap(), (42, 42));
+    }
+
     #[test]
     fn port_in_use_reported() {
         let h = start_mock();
         let mock = PipeMock::new();
         let fd = mock.r;
         let dev = descriptors::parse(&descriptors::tests::xbox360_raw(), "1-1", "p", 1, 5, 2).unwrap();
-        let r = start_inner(mock, fd, libc::POLLIN, dev, ServerConfig { port: h.local_port, policy: AccessPolicy::default() });
+        let r = start_inner(mock, fd, libc::POLLIN, dev, ServerConfig { port: h.local_port, policy: AccessPolicy::default(), return_on_detach: None });
         assert!(r.is_err());
     }
 }

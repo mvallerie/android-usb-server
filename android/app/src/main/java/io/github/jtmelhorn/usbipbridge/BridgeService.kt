@@ -101,6 +101,8 @@ class BridgeService : Service() {
                 }
                 "attached" -> publish(Phase.ATTACHED, "Attached by ${json.optString("client")}", json)
                 "listening" -> publish(Phase.LISTENING, listeningMessage(), json)
+                "with_android" -> publish(Phase.LISTENING, withAndroidMessage(), json)
+                "connection_lost" -> publish(Phase.LISTENING, connectionLostMessage(json.optString("detail")), json)
                 "stopped" -> {
                     stopNative()
                     publish(Phase.ERROR, "Server stopped unexpectedly; see logcat (UsbIpCore).", json)
@@ -178,8 +180,10 @@ class BridgeService : Service() {
             return
         }
         // Claim every interface with force=true: this detaches Android's own gamepad driver so the
-        // input no longer reaches Android or Moonlight, only the USB/IP client.
-        for (i in 0 until d.interfaceCount) {
+        // input no longer reaches Android or Moonlight, only the USB/IP client. With "return on
+        // detach" the core does this itself when a PC attaches.
+        val returnOnDetach = prefs.returnOnDetach
+        for (i in 0 until if (returnOnDetach) 0 else d.interfaceCount) {
             val itf = d.getInterface(i)
             if (itf.alternateSetting != 0) continue
             if (conn.claimInterface(itf, true)) {
@@ -202,6 +206,7 @@ class BridgeService : Service() {
             handle = NativeBridge.nativeStart(
                 conn.fileDescriptor, raw, bus, dev, d.deviceName, prefs.port,
                 prefs.allowedClient.ifBlank { null }, prefs.verbose,
+                returnOnDetach, prefs.lostDelaySec,
             )
         } catch (e: IOException) {
             releaseUsb(conn)
@@ -212,7 +217,7 @@ class BridgeService : Service() {
         connection = conn
         acquireLocks()
         Log.i(TAG, "sharing ${UsbDevices.label(d)} on port ${prefs.port}")
-        publish(Phase.LISTENING, listeningMessage())
+        publish(Phase.LISTENING, if (returnOnDetach) withAndroidMessage() else listeningMessage())
         handler.postDelayed(statusPoll, STATUS_PERIOD_MS)
     }
 
@@ -255,9 +260,16 @@ class BridgeService : Service() {
         wifiLock = null
     }
 
-    private fun listeningMessage(): String {
-        val ips = Net.localIpv4().ifEmpty { listOf("<shield-ip>") }
-        return "Listening on ${ips.joinToString(", ")} port ${prefs.port} — waiting for the PC to attach."
+    private fun address() = "${Net.localIpv4().ifEmpty { listOf("<shield-ip>") }.joinToString(", ")} port ${prefs.port}"
+
+    private fun listeningMessage() = "Listening on ${address()} — waiting for the PC to attach."
+
+    private fun withAndroidMessage() = "Device is with Android. Listening on ${address()} — waiting for the PC to attach."
+
+    /** [secondsLeft] is empty when the device is kept; rounded up to 10 s to limit notification updates. */
+    private fun connectionLostMessage(secondsLeft: String): String {
+        val s = secondsLeft.toIntOrNull() ?: return "Connection to the PC lost. Device kept until the PC attaches and detaches again."
+        return "Connection to the PC lost. Device goes back to Android within ${(s / 10 + 1) * 10} s."
     }
 
     private fun publish(phase: Phase, message: String, status: JSONObject? = null) {

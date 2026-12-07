@@ -18,7 +18,7 @@ use crate::backend::{Completion, Submit, TransferKind, UsbBackend};
 use crate::descriptors::SPEED_UNKNOWN;
 use crate::errno;
 use crate::usbfs_sys::*;
-use crate::{log_error, log_warn};
+use crate::{log_error, log_info, log_warn};
 
 struct Slot {
     urb: Box<UsbdevfsUrb>,
@@ -34,6 +34,8 @@ pub struct UsbFs {
     slots: Vec<Slot>,
     free: Vec<usize>,
     in_flight: usize,
+    /// Interfaces taken by `acquire` and not yet given back.
+    held: Vec<u8>,
 }
 
 // SAFETY: the raw pointers inside the slots only ever point into memory owned by this struct,
@@ -48,7 +50,7 @@ impl UsbFs {
     /// Wrap a usbdevfs fd. The caller keeps ownership of the fd and must keep it open until this
     /// value is dropped.
     pub fn new(fd: RawFd) -> Self {
-        Self { fd, slots: Vec::with_capacity(16), free: Vec::with_capacity(16), in_flight: 0 }
+        Self { fd, slots: Vec::with_capacity(16), free: Vec::with_capacity(16), in_flight: 0, held: Vec::new() }
     }
 
     pub fn fd(&self) -> RawFd {
@@ -64,6 +66,41 @@ impl UsbFs {
             SPEED_UNKNOWN
         } else {
             r as u32
+        }
+    }
+
+    fn interface_ioctl(&self, request: u32, interface: u8) -> Result<(), i32> {
+        let mut n = interface as c_uint;
+        // SAFETY: CLAIMINTERFACE / RELEASEINTERFACE read one unsigned int.
+        let r = unsafe { libc::ioctl(self.fd, request as _, &mut n as *mut c_uint) };
+        if r < 0 {
+            Err(errno_now())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `USBDEVFS_CONNECT` / `USBDEVFS_DISCONNECT` on one interface. For CONNECT, `Ok(true)` means a
+    /// kernel driver bound and `Ok(false)` that none wants the interface.
+    fn driver_ioctl(&self, code: u32, interface: u8) -> Result<bool, i32> {
+        let mut ctl = UsbdevfsIoctl { ifno: interface as c_int, ioctl_code: code as c_int, data: std::ptr::null_mut() };
+        // SAFETY: valid pointer to a correctly laid out struct; both sub-requests carry no data.
+        let r = unsafe { libc::ioctl(self.fd, USBDEVFS_IOCTL as _, &mut ctl as *mut UsbdevfsIoctl) };
+        if r < 0 {
+            Err(errno_now())
+        } else {
+            Ok(r > 0)
+        }
+    }
+
+    /// Same sequence as Android's `claimInterface(force = true)`.
+    fn claim(&self, interface: u8) -> Result<(), i32> {
+        match self.interface_ioctl(USBDEVFS_CLAIMINTERFACE, interface) {
+            Err(errno::EBUSY) => {
+                let _ = self.driver_ioctl(USBDEVFS_DISCONNECT, interface);
+                self.interface_ioctl(USBDEVFS_CLAIMINTERFACE, interface)
+            }
+            r => r,
         }
     }
 
@@ -102,6 +139,38 @@ impl UsbFs {
 }
 
 impl UsbBackend for UsbFs {
+    fn acquire(&mut self, interfaces: &[u8]) -> Result<(), i32> {
+        for &n in interfaces {
+            // Recorded first: if the claim fails after the driver was unbound, `release` rebinds it.
+            self.held.push(n);
+            if let Err(e) = self.claim(n) {
+                log_error!("cannot claim interface {n} (errno {e})");
+                self.release();
+                return Err(-e);
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        // Two passes: a driver that spans several interfaces (e.g. cdc-acm) only binds once all of
+        // them are free.
+        for &n in &held {
+            let _ = self.interface_ioctl(USBDEVFS_RELEASEINTERFACE, n);
+        }
+        for &n in &held {
+            match self.driver_ioctl(USBDEVFS_CONNECT, n) {
+                Ok(true) => log_info!("interface {n}: kernel driver bound again"),
+                Ok(false) => log_info!("interface {n}: no kernel driver for it"),
+                // EBUSY: already bound along with an earlier interface.
+                Err(errno::EBUSY) => {}
+                Err(errno::ENODEV) => return, // unplugged: nothing to give back
+                Err(e) => log_warn!("interface {n}: kernel driver did not bind (errno {e})"),
+            }
+        }
+    }
+
     fn submit(&mut self, s: &Submit<'_>) -> Result<(), i32> {
         let is_in = s.is_in();
         let (typ, data_len) = match s.kind {
@@ -237,6 +306,9 @@ impl UsbBackend for UsbFs {
 
 impl Drop for UsbFs {
     fn drop(&mut self) {
+        if !self.held.is_empty() {
+            self.release(); // only after a panic: the server releases before it ends
+        }
         if self.in_flight == 0 {
             return;
         }

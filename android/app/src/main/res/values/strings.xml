@@ -15,5 +15,7 @@
     <string name="port">TCP port (default 3240)</string>
     <string name="allowed_client">Only allow this PC (IP address, empty = any local-network address)</string>
     <string name="verbose">Verbose URB log (diagnostics only; adds per-transfer logging)</string>
+    <string name="return_on_detach">Give the device back to Android when the PC detaches</string>
+    <string name="lost_delay">If the connection is lost instead, give it back after (seconds, 0 = keep it)</string>
     <string name="channel_name">Sharing status</string>
 </resources>

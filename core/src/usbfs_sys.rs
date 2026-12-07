@@ -57,6 +57,14 @@ pub struct UsbdevfsSetInterface {
     pub altsetting: c_uint,
 }
 
+/// `struct usbdevfs_ioctl`: a request aimed at one interface (here CONNECT / DISCONNECT).
+#[repr(C)]
+pub struct UsbdevfsIoctl {
+    pub ifno: c_int,
+    pub ioctl_code: c_int,
+    pub data: *mut c_void,
+}
+
 const IOC_NONE: u32 = 0;
 const IOC_WRITE: u32 = 1;
 const IOC_READ: u32 = 2;
@@ -69,6 +77,12 @@ pub const USBDEVFS_SETINTERFACE: u32 = ioc(IOC_READ, 4, size_of::<UsbdevfsSetInt
 pub const USBDEVFS_SUBMITURB: u32 = ioc(IOC_READ, 10, size_of::<UsbdevfsUrb>());
 pub const USBDEVFS_DISCARDURB: u32 = ioc(IOC_NONE, 11, 0);
 pub const USBDEVFS_REAPURBNDELAY: u32 = ioc(IOC_WRITE, 13, size_of::<*mut c_void>());
+pub const USBDEVFS_CLAIMINTERFACE: u32 = ioc(IOC_READ, 15, size_of::<c_uint>());
+pub const USBDEVFS_RELEASEINTERFACE: u32 = ioc(IOC_READ, 16, size_of::<c_uint>());
+pub const USBDEVFS_IOCTL: u32 = ioc(IOC_READ | IOC_WRITE, 18, size_of::<UsbdevfsIoctl>());
+/// Sub-requests of `USBDEVFS_IOCTL`: unbind / re-probe the interface's kernel driver.
+pub const USBDEVFS_DISCONNECT: u32 = ioc(IOC_NONE, 22, 0);
+pub const USBDEVFS_CONNECT: u32 = ioc(IOC_NONE, 23, 0);
 pub const USBDEVFS_CLEAR_HALT: u32 = ioc(IOC_READ, 21, size_of::<c_uint>());
 pub const USBDEVFS_RESET: u32 = ioc(IOC_NONE, 20, 0);
 pub const USBDEVFS_GET_SPEED: u32 = ioc(IOC_NONE, 31, 0);
@@ -84,15 +98,21 @@ mod tests {
             assert_eq!(size_of::<UsbdevfsUrb>(), 56);
             assert_eq!(USBDEVFS_SUBMITURB, 0x8038_550a);
             assert_eq!(USBDEVFS_REAPURBNDELAY, 0x4008_550d);
+            assert_eq!(USBDEVFS_IOCTL, 0xc010_5512);
         } else {
             assert_eq!(size_of::<UsbdevfsUrb>(), 44);
             assert_eq!(USBDEVFS_SUBMITURB, 0x802c_550a);
             assert_eq!(USBDEVFS_REAPURBNDELAY, 0x4004_550d);
+            assert_eq!(USBDEVFS_IOCTL, 0xc00c_5512);
         }
         assert_eq!(USBDEVFS_SETINTERFACE, 0x8008_5504);
         assert_eq!(USBDEVFS_DISCARDURB, 0x0000_550b);
         assert_eq!(USBDEVFS_CLEAR_HALT, 0x8004_5515);
         assert_eq!(USBDEVFS_GET_SPEED, 0x0000_551f);
         assert_eq!(USBDEVFS_RESET, 0x0000_5514);
+        assert_eq!(USBDEVFS_CLAIMINTERFACE, 0x8004_550f);
+        assert_eq!(USBDEVFS_RELEASEINTERFACE, 0x8004_5510);
+        assert_eq!(USBDEVFS_DISCONNECT, 0x0000_5516);
+        assert_eq!(USBDEVFS_CONNECT, 0x0000_5517);
     }
 }

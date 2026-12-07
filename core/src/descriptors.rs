@@ -27,6 +27,8 @@ pub fn ep_index(address: u8) -> usize {
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub record: DeviceRecord,
+    /// `bInterfaceNumber` of each entry in `record.interfaces`.
+    pub interface_numbers: Vec<u8>,
     pub endpoints: [EpKind; 32],
     pub max_packet0: u8,
     pub bcd_usb: u16,
@@ -111,6 +113,7 @@ pub fn parse(
     interfaces.sort_by_key(|(n, _)| *n);
 
     Ok(DeviceInfo {
+        interface_numbers: interfaces.iter().map(|(n, _)| *n).collect(),
         record: DeviceRecord {
             path: path.to_string(),
             busid: busid.to_string(),

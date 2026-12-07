@@ -34,6 +34,14 @@ class Prefs(ctx: Context) {
     var verbose: Boolean
         get() = sp.getBoolean("verbose", false)
         set(v) = sp.edit().putBoolean("verbose", v).apply()
+    /** Leave the device to Android until a PC attaches, and give it back when the PC detaches. */
+    var returnOnDetach: Boolean
+        get() = sp.getBoolean("returnOnDetach", false)
+        set(v) = sp.edit().putBoolean("returnOnDetach", v).apply()
+    /** With [returnOnDetach]: seconds to keep the device after a lost connection; 0 = keep it. */
+    var lostDelaySec: Int
+        get() = sp.getInt("lostDelaySec", 60)
+        set(v) = sp.edit().putInt("lostDelaySec", v).apply()
     /** The user's last explicit start/stop; used to resume after the adapter re-enumerates. */
     var sharingEnabled: Boolean
         get() = sp.getBoolean("sharingEnabled", false)
