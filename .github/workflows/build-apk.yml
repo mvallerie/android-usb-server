@@ -1,0 +1,61 @@
+# Place in your fork of jtmelhorn/android-usb-server at .github/workflows/build-apk.yml
+# then run it from the Actions tab ("Build APK" -> "Run workflow").
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Checks that gradle-wrapper.jar is an official Gradle release before running it.
+      - uses: gradle/actions/wrapper-validation@v4
+
+      # Adds Valve (0x28de = 10462, Steam Controller puck) to the USB filter so Android can
+      # remember "always open" for the puck and sharing resumes after it re-enumerates.
+      - name: Add the Steam Controller puck (Valve) to the USB device filter
+        run: |
+          f=android/app/src/main/res/xml/device_filter.xml
+          grep -q 'vendor-id="10462"' "$f" || sed -i 's#</resources>#    <usb-device vendor-id="10462" />\n</resources>#' "$f"
+          grep -q 'vendor-id="10462"' "$f"
+          cat "$f"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install the Android NDK and platform pinned by the project
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "ndk;27.2.12479018" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+
+      - name: Install the Rust toolchain pinned in core/rust-toolchain.toml
+        working-directory: core
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+
+      - name: Rust unit tests
+        working-directory: core
+        run: cargo test --locked
+
+      - name: Build the APK (debug-signed, installable by sideloading)
+        working-directory: android
+        run: bash ./gradlew --no-daemon assembleDebug
+
+      - name: SHA-256 of the APK
+        run: sha256sum android/app/build/outputs/apk/debug/*.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: usbip-bridge-apk
+          path: android/app/build/outputs/apk/debug/*.apk
